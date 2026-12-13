@@ -12,6 +12,17 @@
  * - POST /api/draft-image {key, wa_id, message_id, image_url, caption}  fetch a web image as a held image draft (sends nothing)
  * - POST /api/approve-image {key, wa_id, message_id}  upload + send the stored image draft as a reply
  * - GET  /media/:messageId?key=...   serve a downloaded client photo or voice note (key-gated)
+ * MESSENGER (Facebook Page, SHADOW MODE — infrastructure only, added
+ * 2026-12-12; NO automatic replies to clients, nothing is sent unless
+ * /api/messenger/send is called explicitly with the panel key):
+ * - GET  /webhook/messenger          Meta verification (own verify token)
+ * - POST /webhook/messenger          Page events (object=page, messaging[])
+ * - GET  /api/messenger/conversations?key=...  list Messenger conversations
+ * - POST /api/messenger/send {key, psid, text} send text via Send API
+ *   (needs env MESSENGER_PAGE_TOKEN; without it the endpoint errors
+ *   cleanly and sends nothing). Messenger data lives in its OWN store
+ *   file (data/messenger-conversations.json), fully separate from
+ *   WhatsApp conversations.
  * Data is persisted to data/conversations.json (atomic writes).
  * The access token is read from ../whatsapp-credentials.json (server-side only).
  * SEND MODE (controlled test, restricted): automatic replies are enabled
@@ -66,6 +77,10 @@ const DIR = __dirname;
 // local JSON files as fallback for runs on this VM. Never commit secrets.
 // Env vars: WHATSAPP_TOKEN, WEBHOOK_VERIFY_TOKEN, PANEL_KEY,
 // WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_WABA_ID.
+// Messenger (Facebook Page) env vars: MESSENGER_VERIFY_TOKEN (optional;
+// a built-in default below is used until it is set in the dashboard),
+// MESSENGER_PAGE_TOKEN (Page access token, required only to SEND),
+// MESSENGER_PAGE_ID (optional).
 function loadJsonIfExists(p) {
   try {
     return JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -85,8 +100,22 @@ const CONFIG = {
   webhook_url: process.env.RENDER_EXTERNAL_URL
     ? process.env.RENDER_EXTERNAL_URL + '/webhook'
     : CONFIG_FILE.webhook_url || '',
+  // Messenger webhook verify token: our own invented value (handshake
+  // only, not an account secret). Env var wins, then the local config
+  // file, then this built-in default so the endpoint verifies right
+  // after deploy. Set MESSENGER_VERIFY_TOKEN in the Render dashboard to
+  // rotate it without a code change.
+  messenger_verify_token:
+    process.env.MESSENGER_VERIFY_TOKEN ||
+    CONFIG_FILE.messenger_verify_token ||
+    'egkAmPNjyV66IM-BzbbvaHlQNszUr4MJc0Ewp_o2q7A',
+  messenger_page_id: process.env.MESSENGER_PAGE_ID || CONFIG_FILE.messenger_page_id || '1239570625917016',
 };
 const ACCESS_TOKEN = process.env.WHATSAPP_TOKEN || CREDS_FILE.access_token || '';
+// Facebook Page access token for the Messenger Send API. Env only: it is
+// a real secret and must never be committed. Empty until Omar/Ronin
+// provision it; /api/messenger/send errors cleanly while it is missing.
+const MESSENGER_PAGE_TOKEN = process.env.MESSENGER_PAGE_TOKEN || '';
 const DATA_DIR = path.join(DIR, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'conversations.json');
 const PORT = parseInt(process.env.PORT || '3100', 10);
@@ -640,7 +669,7 @@ async function handleInbound(store, value) {
   });
 }
 
-function graphPost(path, body, version) {
+function graphPost(path, body, version, token) {
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(body);
     const req = https.request(
@@ -649,7 +678,7 @@ function graphPost(path, body, version) {
         path: '/' + (version || GRAPH_VERSION) + path,
         method: 'POST',
         headers: {
-          Authorization: 'Bearer ' + ACCESS_TOKEN,
+          Authorization: 'Bearer ' + (token || ACCESS_TOKEN),
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(data),
         },
@@ -797,6 +826,150 @@ function sortedConversations(store) {
     .sort((a, b) => new Date(b.last_ts) - new Date(a.last_ts));
 }
 
+/* ---------------- Messenger (Facebook Page) — SHADOW MODE ----------------
+ * Separate store file and conversation shape from WhatsApp; nothing here
+ * ever auto-replies. Inbound Page events are only recorded so Ronin can
+ * read them via GET /api/messenger/conversations and draft in shadow
+ * mode, exactly like WhatsApp before controlled activation. Writes run
+ * through the same withStore queue as WhatsApp so read-modify-write
+ * sequences never interleave. */
+const MESSENGER_DATA_FILE = path.join(DATA_DIR, 'messenger-conversations.json');
+
+function loadMessengerStore() {
+  try {
+    return JSON.parse(fs.readFileSync(MESSENGER_DATA_FILE, 'utf8'));
+  } catch (e) {
+    return { conversations: {} };
+  }
+}
+
+function saveMessengerStore(store) {
+  const tmp = MESSENGER_DATA_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+  fs.renameSync(tmp, MESSENGER_DATA_FILE);
+}
+
+function getOrCreateMessengerConv(store, psid) {
+  if (!store.conversations[psid]) {
+    store.conversations[psid] = {
+      psid: psid,
+      name: '',
+      unread: 0,
+      created_at: new Date().toISOString(),
+      last_message: '',
+      last_ts: new Date().toISOString(),
+      messages: [],
+    };
+  }
+  return store.conversations[psid];
+}
+
+function messengerAttachmentText(attachments) {
+  const types = (attachments || []).map((a) => (a && a.type) || 'file');
+  return '[Adjunto: ' + types.join(', ') + ']';
+}
+
+/* Record one entry[].messaging[] event. Returns true if a message was
+ * stored. Dedupes by mid. Echoes (replies sent from Business Suite or
+ * the Page inbox) are stored as outbound so the thread stays complete;
+ * delivery/read receipts and other event kinds are ignored safely. */
+function handleMessengerEvent(store, event) {
+  if (!event || typeof event !== 'object') return false;
+  const senderId = event.sender && event.sender.id ? String(event.sender.id) : '';
+  const recipientId = event.recipient && event.recipient.id ? String(event.recipient.id) : '';
+  const ts = event.timestamp ? new Date(event.timestamp).toISOString() : new Date().toISOString();
+
+  if (event.message) {
+    const m = event.message;
+    const isEcho = !!m.is_echo;
+    // For echoes the client is the recipient; otherwise the sender.
+    const psid = isEcho ? recipientId : senderId;
+    if (!psid) return false;
+    const conv = getOrCreateMessengerConv(store, psid);
+    const mid = m.mid || '';
+    if (mid && conv.messages.some((x) => x.id === mid)) return false;
+    let text = typeof m.text === 'string' ? m.text : '';
+    let type = 'text';
+    if (Array.isArray(m.attachments) && m.attachments.length) {
+      type = 'attachment';
+      text = (text ? text + ' ' : '') + messengerAttachmentText(m.attachments);
+    }
+    if (m.quick_reply && m.quick_reply.payload) type = 'quick_reply';
+    const stored = {
+      id: mid,
+      direction: isEcho ? 'out' : 'in',
+      type: type,
+      text: text,
+      timestamp: ts,
+      status: isEcho ? 'sent' : 'received',
+    };
+    if (Array.isArray(m.attachments) && m.attachments.length) {
+      stored.attachments = m.attachments.map((a) => ({
+        type: (a && a.type) || 'file',
+        url: (a && a.payload && a.payload.url) || '',
+      }));
+    }
+    if (m.quick_reply && m.quick_reply.payload) stored.quick_reply_payload = m.quick_reply.payload;
+    if (isEcho) stored.source = 'echo';
+    conv.messages.push(stored);
+    if (!isEcho) conv.unread = (conv.unread || 0) + 1;
+    conv.last_message = text;
+    conv.last_ts = ts;
+    return true;
+  }
+
+  if (event.postback) {
+    if (!senderId) return false;
+    const conv = getOrCreateMessengerConv(store, senderId);
+    const mid = event.postback.mid || '';
+    if (mid && conv.messages.some((x) => x.id === mid)) return false;
+    const text = event.postback.title || event.postback.payload || '[Postback]';
+    conv.messages.push({
+      id: mid,
+      direction: 'in',
+      type: 'postback',
+      text: text,
+      postback_payload: event.postback.payload || '',
+      timestamp: ts,
+      status: 'received',
+    });
+    conv.unread = (conv.unread || 0) + 1;
+    conv.last_message = text;
+    conv.last_ts = ts;
+    return true;
+  }
+
+  // delivery, read, optin, referral, account_linking, etc.: nothing to
+  // store in shadow mode; never break the webhook 200.
+  return false;
+}
+
+function sortedMessengerConversations(store) {
+  return Object.values(store.conversations)
+    .map((c) => ({
+      psid: c.psid,
+      name: c.name || '',
+      unread: c.unread || 0,
+      last_message: c.last_message || '',
+      last_ts: c.last_ts || c.created_at,
+      messages: c.messages,
+    }))
+    .sort((a, b) => new Date(b.last_ts) - new Date(a.last_ts));
+}
+
+async function sendMessengerText(psid, text) {
+  return graphPost(
+    '/me/messages',
+    {
+      recipient: { id: psid },
+      messaging_type: 'RESPONSE',
+      message: { text: text },
+    },
+    GRAPH_VERSION,
+    MESSENGER_PAGE_TOKEN
+  );
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
@@ -846,6 +1019,97 @@ const server = http.createServer(async (req, res) => {
       console.error('Error handling webhook event:', e);
     }
     return json(res, 200, { received: true });
+  }
+
+  // ---- Messenger (Facebook Page) webhook verification ----
+  if (pathname === '/webhook/messenger' && req.method === 'GET') {
+    const mode = url.searchParams.get('hub.mode');
+    const token = url.searchParams.get('hub.verify_token');
+    const challenge = url.searchParams.get('hub.challenge');
+    if (mode === 'subscribe' && token === CONFIG.messenger_verify_token) {
+      console.log(new Date().toISOString(), 'Messenger webhook verified OK');
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      return res.end(challenge || '');
+    }
+    console.log(new Date().toISOString(), 'Messenger webhook verification FAILED (wrong token/mode)');
+    return json(res, 403, { error: 'verification failed' });
+  }
+
+  // ---- Messenger (Facebook Page) webhook events — SHADOW MODE ----
+  // Record only; never auto-reply. Always 200 fast so Meta does not retry.
+  if (pathname === '/webhook/messenger' && req.method === 'POST') {
+    const body = await readBody(req);
+    try {
+      if (body && body.object === 'page') {
+        await withStore(async () => {
+          const store = loadMessengerStore();
+          let stored = 0;
+          for (const entry of body.entry || []) {
+            for (const event of entry.messaging || []) {
+              if (handleMessengerEvent(store, event)) stored++;
+            }
+          }
+          if (stored) saveMessengerStore(store);
+          console.log(
+            new Date().toISOString(),
+            'Messenger event received. Stored:',
+            stored,
+            'Conversations:',
+            Object.keys(store.conversations).length
+          );
+        });
+      }
+    } catch (e) {
+      console.error('Error handling Messenger webhook event:', e);
+    }
+    return json(res, 200, { received: true });
+  }
+
+  // ---- Messenger panel API (key-gated, shadow mode) ----
+  if (pathname === '/api/messenger/conversations' && req.method === 'GET') {
+    if (!authorized(req)) return json(res, 401, { error: 'unauthorized' });
+    const store = loadMessengerStore();
+    return json(res, 200, { conversations: sortedMessengerConversations(store) });
+  }
+
+  if (pathname === '/api/messenger/send' && req.method === 'POST') {
+    const body = await readBody(req);
+    if (!authorized(req, body)) return json(res, 401, { error: 'unauthorized' });
+    const psid = String(body.psid || '').trim();
+    const text = String(body.text || '').trim();
+    if (!psid || !text) return json(res, 400, { error: 'psid and text are required' });
+    if (!MESSENGER_PAGE_TOKEN) {
+      return json(res, 503, { error: 'MESSENGER_PAGE_TOKEN not configured; nothing sent' });
+    }
+    try {
+      const out = await withStore(async () => {
+        const result = await sendMessengerText(psid, text);
+        if (result.status >= 200 && result.status < 300 && result.body.message_id) {
+          const store = loadMessengerStore();
+          const conv = getOrCreateMessengerConv(store, psid);
+          conv.messages.push({
+            id: result.body.message_id,
+            direction: 'out',
+            type: 'text',
+            text: text,
+            timestamp: new Date().toISOString(),
+            status: 'sent',
+          });
+          conv.last_message = text;
+          conv.last_ts = new Date().toISOString();
+          saveMessengerStore(store);
+          return { code: 200, obj: { ok: true, message_id: result.body.message_id } };
+        }
+        return {
+          code: 502,
+          obj: { error: 'Messenger Send API error', status: result.status, detail: result.body },
+        };
+      });
+      return json(res, out.code, out.obj);
+    } catch (e) {
+      console.error('Error sending Messenger message:', e);
+      return json(res, 502, { error: 'Messenger send failed' });
+    }
   }
 
   if (pathname === '/api/health' && req.method === 'GET') {
