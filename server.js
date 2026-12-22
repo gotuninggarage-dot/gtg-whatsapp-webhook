@@ -193,7 +193,9 @@ const BUSINESS = {
  * automatic replies. The allowlist is checked BEFORE any automatic send;
  * every other number stays draft-only. Expand/remove only with Omar's
  * explicit authorization after the controlled tests pass. */
-const AUTO_SEND_ALLOWLIST = ['5215660419427', '5217716013896'];
+// Modo público (Omar, 2026-12-22): el saludo instantáneo sale para
+// cualquier cliente; solo se excluye la conversación ignorada de Oscar.
+const AUTO_SEND_DENYLIST = ['5217822102718'];
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(MEDIA_DIR)) fs.mkdirSync(MEDIA_DIR, { recursive: true });
@@ -296,7 +298,9 @@ function classify(text) {
       draft: BUSINESS.holdingReply,
     };
   }
-  if (HAS(t, ['hola', 'buenas', 'buenos dias', 'buenas tardes', 'buenas noches', 'que tal'])) {
+  const SERVICE_KW = ['ppf', 'wrap', 'polarizado', 'body kit', 'radio', 'pantalla', 'iluminacion', 'luces', 'faro', 'off-road', 'off road', 'suspension', 'llantas', 'rines', 'levantamiento', 'toldo', 'franjas', 'lineas deportivas', 'espejos', 'promocion'];
+  if (HAS(t, ['hola', 'buenas', 'buenos dias', 'buenas tardes', 'buenas noches', 'que tal']) ||
+      (HAS(t, ['informacion', 'quiero saber', 'que servicios', 'sus servicios', 'que hacen', 'que ofrecen']) && !HAS(t, SERVICE_KW))) {
     return {
       category: 'greeting',
       needs_approval: false,
@@ -534,8 +538,8 @@ async function downloadInboundMedia(mediaId, messageId) {
  * directly); never call it from outside the queue.
  */
 async function tryAutoReply(store, conv, inboundMsg, cls) {
-  if (!AUTO_SEND_ALLOWLIST.includes(conv.wa_id)) {
-    console.log(new Date().toISOString(), 'AUTO-SEND skipped (not allowlisted):', conv.wa_id, inboundMsg.id);
+  if (AUTO_SEND_DENYLIST.includes(conv.wa_id)) {
+    console.log(new Date().toISOString(), 'AUTO-SEND skipped (denylisted):', conv.wa_id, inboundMsg.id);
     return;
   }
   // At-most-once: a message that already had an automatic-send attempt
