@@ -195,7 +195,7 @@ const BUSINESS = {
  * explicit authorization after the controlled tests pass. */
 // Modo público (Omar, 2026-12-22): el saludo instantáneo sale para
 // cualquier cliente; solo se excluye la conversación ignorada de Oscar.
-const AUTO_SEND_DENYLIST = ['5217822102718'];
+const AUTO_SEND_DENYLIST = ['5217822102718', '5217713637371'];
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(MEDIA_DIR)) fs.mkdirSync(MEDIA_DIR, { recursive: true });
